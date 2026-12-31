@@ -1,0 +1,102 @@
+name: Build sandbox mod APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GODOT_VERSION: 4.5.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the game zip
+        run: |
+          unzip -o -q ./*.zip -x ".github/*"
+          test -f project.godot && test -f addons/HandTracker/plugin.cfg
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Download the hand model into the plugin
+        run: |
+          mkdir -p android-plugin/plugin/src/main/assets
+          curl -fsSL -o android-plugin/plugin/src/main/assets/hand_landmarker.task \
+            https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+
+      - name: Build the HandTracker plugin
+        working-directory: android-plugin
+        run: |
+          gradle :plugin:assembleRelease --no-daemon
+          mkdir -p ../addons/HandTracker/bin
+          cp plugin/build/outputs/aar/HandTracker-release.aar ../addons/HandTracker/bin/
+
+      - name: Install Godot and its export templates
+        run: |
+          cd /tmp
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q godot.zip
+          sudo mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
+          curl -fsSL -o templates.tpz "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          unzip -q templates.tpz -d /tmp/tpl
+          mv /tmp/tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/"
+
+      - name: Point Godot at the Android SDK and Java
+        working-directory: .
+        run: |
+          godot --headless --editor --quit || true
+          python3 - <<'PY'
+          import glob, os, re
+          files = glob.glob(os.path.expanduser('~/.config/godot/editor_settings-4*.tres'))
+          path = files[0]
+          s = open(path).read()
+          want = {
+              'export/android/android_sdk_path': os.environ['ANDROID_HOME'],
+              'export/android/java_sdk_path': os.environ['JAVA_HOME'],
+          }
+          for k, v in want.items():
+              line = f'{k} = "{v}"'
+              if re.search('^' + re.escape(k) + ' = .*$', s, re.M):
+                  s = re.sub('^' + re.escape(k) + ' = .*$', line, s, flags=re.M)
+              else:
+                  s = s.rstrip('\n') + '\n' + line + '\n'
+          open(path, 'w').write(s)
+          print(path)
+          print('\n'.join(l for l in s.splitlines() if 'export/android' in l))
+          PY
+
+      - name: Export the APK
+        working-directory: .
+        run: |
+          godot --headless --import || true
+          godot --headless --install-android-build-template --export-debug "Android" sandbox-mod.apk
+          ls -la sandbox-mod.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-mod-apk
+          path: sandbox-mod.apk
+
+      - name: Publish to the "apk-latest" release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete apk-latest --yes --cleanup-tag || true
+          gh release create apk-latest sandbox-mod.apk \
+            --target "$GITHUB_SHA" \
+            --title "Sandbox mod APK (latest build)" \
+            --notes "Built from commit ${GITHUB_SHA::7}. On your phone, tap sandbox-mod.apk to download and install."
